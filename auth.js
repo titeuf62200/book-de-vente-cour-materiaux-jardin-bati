@@ -138,6 +138,32 @@ function bookWatchMedia(){
  },{rootMargin:'350px 0px'});
  for(const el of cards)if(!bookMediaLoaded.has(el.dataset.catalogRef))bookMediaObserver.observe(el);
 }
+// Charge toutes les références par lots, y compris au-delà de la limite REST.
+async function bookLoadAllProducts(){
+ const pageSize=500;
+ const fields='reference,designation,ean,rayon,sous_rayon,sous_rayon_code,notes,page_source,archived';
+ const rows=[],seen=new Set();
+ let total=null;
+ while(total===null||rows.length<total){
+  const offset=rows.length;
+  const {data,error,count}=await bookClient.from('book_catalog_products')
+   .select(fields,{count:'exact'})
+   .order('rayon').order('sous_rayon').order('reference')
+   .range(offset,offset+pageSize-1);
+  if(error)throw error;
+  if(!Number.isInteger(count)||count<0)throw new Error('Nombre de références non confirmé par le serveur.');
+  if(total===null)total=count;
+  if(count!==total)throw new Error('Le catalogue a changé pendant le chargement : actualisez.');
+  const batch=data||[];
+  if(!batch.length&&rows.length<total)throw new Error('Catalogue incomplet : actualisez.');
+  for(const row of batch){
+   if(seen.has(row.reference))throw new Error('Catalogue modifié pendant le chargement : actualisez.');
+   seen.add(row.reference);rows.push(row);
+  }
+  if(rows.length>total)throw new Error('Catalogue incohérent : actualisez.');
+ }
+ return {data:rows,error:null};
+}
 async function bookRefresh(){
  if(!bookClient||!bookRole)return false;
  if(bookRefreshTask)return bookRefreshTask;
@@ -148,9 +174,7 @@ async function bookRefresh(){
    // Ne plus transférer les ~31 Mo de photos/croquis lors de la connexion.
    // Les deux lectures de données légères sont parallèles.
    const [catalog,sections]=await Promise.all([
-    bookClient.from('book_catalog_products')
-     .select('reference,designation,ean,rayon,sous_rayon,sous_rayon_code,notes,page_source,archived')
-     .order('rayon').order('sous_rayon').order('reference'),
+    bookLoadAllProducts(),
     bookClient.from('book_catalog_sections')
      .select('rayon,sector_code,display_code,color,display_name,is_hidden')
    ]);
@@ -226,16 +250,17 @@ async function bookSaveItem(item,originalRef=null){
   throw new Error('Visuels originaux non chargés : réouvrez la fiche avant d’enregistrer.');
  const row=toRemote(item);
  if(row.ean&&!validEan(row.ean))throw new Error('EAN-13 incorrect : les barres doivent correspondre au numéro.');
- const {data:saved,error}=await bookClient.from('book_catalog_products')
-   .upsert(row,{onConflict:'reference'})
+ // Un ajout ne doit jamais écraser une référence existante absente du cache.
+ const table=bookClient.from('book_catalog_products');
+ const write=originalRef?table.update(row).eq('reference',originalRef):table.insert(row);
+ const {data:saved,error}=await write
    .select('reference,rayon,sous_rayon,sous_rayon_code,archived').single();
-  if(error)throw error;
+  if(error){
+   if(error.code==='23505')throw new Error('Cette référence existe déjà sur le serveur. Actualisez le catalogue puis modifiez ou restaurez la fiche existante.');
+   throw error;
+  }
   if(!saved||saved.reference!==row.reference||saved.rayon!==row.rayon||saved.sous_rayon!==row.sous_rayon||saved.sous_rayon_code!==row.sous_rayon_code||saved.archived!==row.archived)
    throw new Error('La référence n’a pas pu être confirmée sur le serveur. Réactualisez le catalogue.');
- if(originalRef&&originalRef!==row.reference){
-   const {error:removeError}=await bookClient.from('book_catalog_products').delete().eq('reference',originalRef);
-   if(removeError)throw new Error('Nouvelle référence enregistrée, mais suppression de l’ancienne impossible : '+removeError.message);
- }
  $('saveStatus').textContent='Catalogue enregistré sur le serveur';
 }
 async function bookGetRole(){
